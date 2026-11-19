@@ -1,0 +1,10 @@
+.venv/
+.tools/
+__pycache__/
+.pytest_cache/
+*.pyc
+artifacts/
+data/*.csv
+.streamlit/secrets.toml
+github-upload/
+aquascope-cloudflare.zip

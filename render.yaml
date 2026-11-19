@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: aquascope-demo
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && python -c "from solubility.data import download_dataset; download_dataset()"
+    startCommand: python -m streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true --browser.gatherUsageStats false
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
