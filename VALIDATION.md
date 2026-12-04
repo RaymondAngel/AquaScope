@@ -1,5 +1,9 @@
 # Validation status
 
+The validation results below describe the version that was checked on November 10, 2026. The optional
+Neon feedback/monitoring layer and MLflow training integration were added afterward and have not yet
+been validated or deployed. Do not treat the results below as verification of those additions.
+
 Validated locally on November 10, 2026, on Windows with CPU execution and Python 3.11.18.
 
 ## Completed checks

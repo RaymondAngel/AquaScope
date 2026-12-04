@@ -13,6 +13,7 @@ Every Python function has a descriptive docstring. Start with `app.py` for the i
 - See the RDKit molecular drawing and eight interpretable descriptors.
 - Read predicted logS, mol/L, and g/L; export predictions to CSV.
 - Compare a mean baseline, random forest, and optionally two small neural networks.
+- Optionally submit anonymous prediction feedback and help build a small monitoring dataset.
 - Inspect real held-out MAE, RMSE, R², and a measured-versus-predicted chart.
 - Explain data preparation, scientific limits, and each library's responsibility.
 
@@ -122,6 +123,41 @@ warnings detect some extrapolation but do not establish a reliable applicability
 No confidence interval is claimed. Estimates are for education and exploratory screening;
 they are not validated laboratory measurements or a basis for safety decisions.
 
+## MLOps and user feedback
+
+The optional monitoring layer records a prediction only when a user explicitly submits the feedback form.
+It stores the selected model, a dataset/config-derived model version, inference time, the eight descriptors,
+whether any descriptor exceeded the training min/max, a helpful/not-helpful rating, and optional comments.
+It does **not** store raw SMILES or ask for identity fields. Comments and measurement notes are stored as
+entered, so users are asked not to include names or confidential details. Optional measured logS values
+are user-reported and are not independently verified. The form explains what is stored before submission.
+
+The protected **MLOps monitor** tab summarizes these opt-in records by model version, shows average
+inference time and the share of recorded molecules outside training descriptor ranges, and summarizes
+feedback. If users submit measured values, it reports MAE/RMSE against those values and labels them as
+unverified. These counts represent submitted records, not all app traffic. Descriptor range excursions
+are a simple warning signal, not a validated statistical drift detector. This project does not yet provide
+automatic alerts, continuous verified accuracy monitoring, model retraining, or rollback.
+
+To enable feedback and monitoring locally or on Render, configure `DATABASE_URL` with a Neon PostgreSQL
+connection string and `AQUASCOPE_ADMIN_TOKEN` with a private dashboard password. Store both as environment
+secrets; never commit real credentials. The app creates its two tables on the first submission. Use Neon's
+pooled connection string for a service workload and ensure its database role can create tables. The core
+predictor still runs when these values are absent; feedback storage and the dashboard stay disabled.
+
+Offline experiment runs can optionally use MLflow. Install the optional dependencies and record a run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-mlops.txt
+.\.venv\Scripts\python.exe train.py --download --mlflow
+```
+
+Use `--neural` to also compare PyTorch and TensorFlow. Without `MLFLOW_TRACKING_URI`, runs are stored
+locally under `artifacts/mlruns`; set that variable to an MLflow tracking server to use a shared tracker.
+The script logs run parameters, package versions in the report, held-out metrics, and the report artifact.
+MLflow tracks offline experiments here; it is not connected to live prediction monitoring or a deployed
+model registry. A shared MLflow deployment also needs durable artifact storage in addition to its database.
+
 ## Verify and capture evidence
 
 ```powershell
@@ -151,4 +187,5 @@ Create a GitHub repository and upload the source files, documentation, and requi
 Review what you upload before publishing. This workspace does not publish to GitHub or LinkedIn automatically.
 
 Future improvements: scaffold-split evaluation, repeated splits, calibrated uncertainty,
-an external validation set, and more complete chemistry standardization.
+an external validation set, statistically tested drift monitoring, verified measurement collection,
+alerts, and more complete chemistry standardization.

@@ -1,7 +1,11 @@
 """Streamlit interface for AquaScope, a chemistry machine-learning portfolio demo."""
 
 import hashlib
+import hmac
 import importlib.util
+import os
+import time
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -12,6 +16,7 @@ from rdkit.Chem import Draw
 from solubility.chemistry import FEATURES, canonical_smiles, describe, parse_molecule
 from solubility.data import DATA_PATH, download_dataset, prepare_dataset
 from solubility.models import predict_molecule, train_models
+from solubility import telemetry
 
 st.set_page_config(page_title="AquaScope | Molecular solubility", page_icon="⚗️", layout="wide")
 
@@ -32,7 +37,7 @@ def load_experiment(dataset_hash, include_neural):
     return frame, features, targets, audit, bundle
 
 
-def show_prediction(frame, bundle):
+def show_prediction(frame, bundle, model_version):
     """Render validated molecular input, structure, predictions, and scope indicators."""
     left, right = st.columns([1.15, 1], gap="large")
     with left:
@@ -41,6 +46,7 @@ def show_prediction(frame, bundle):
         smiles = st.text_input("Molecular structure · SMILES", value=EXAMPLES[example],
                                help="SMILES is a text representation of a molecular structure. Ethanol is CCO.")
         st.caption("Choose an example or replace the text with your own neutral organic molecule.")
+    started = time.perf_counter()
     try:
         mol = parse_molecule(smiles)
         descriptors = describe(smiles)
@@ -51,6 +57,7 @@ def show_prediction(frame, bundle):
     with right:
         st.image(Draw.MolToImage(mol, size=(560, 250)), caption="Structure rendered by RDKit")
     predictions = predict_molecule(bundle, descriptors)
+    latency_ms = (time.perf_counter() - started) * 1000
     st.subheader("Predicted aqueous solubility")
     columns = st.columns(len(predictions))
     for column, (name, value) in zip(columns, predictions.items()):
@@ -75,6 +82,100 @@ def show_prediction(frame, bundle):
                             "predicted_mol_per_L": 10 ** value, "predicted_g_per_L": 10 ** value * descriptors[0]}
                            for name, value in predictions.items()])
     st.download_button("Download predictions · CSV", export.to_csv(index=False), "aquascope_predictions.csv", "text/csv")
+    show_feedback_form(predictions, descriptors, latency_ms, outside, model_version, smiles)
+
+
+def show_feedback_form(predictions, descriptors, latency_ms, outside, model_version, smiles):
+    """Collect opt-in feedback without requesting identity or saving raw SMILES."""
+    if not telemetry.database_url():
+        st.caption("Feedback and monitoring are not enabled on this deployment.")
+        return
+    canonical = canonical_smiles(smiles)
+    molecule_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    with st.expander("Share feedback and an anonymous monitoring record"):
+        st.caption("Submitting stores the selected model's prediction, descriptor values, response time, and your feedback in the monitoring database. AquaScope does not request identity or store your SMILES. Comments and measurement notes are saved as entered; please do not include names or confidential information. Optional measured values are user-reported and are not verified.")
+        with st.form("prediction_feedback"):
+            model_name = st.selectbox("Which model are you giving feedback on?", list(predictions))
+            helpful = st.radio("Was this prediction useful?", ["Yes", "No"], horizontal=True)
+            comment = st.text_area("Optional comment", max_chars=1200)
+            measured_log_s = st.number_input(
+                "Optional measured logS value (leave at 0 if unavailable)",
+                min_value=-20.0, max_value=10.0, value=0.0, step=0.1,
+                help="Only enter a measured result you are comfortable sharing. Add measurement context below.",
+            )
+            has_measurement = st.checkbox("The measured logS value above is available")
+            measurement_notes = st.text_input("Optional measurement context", max_chars=500)
+            consent = st.checkbox("I agree to share this prediction record and feedback without identity or raw SMILES.")
+            submitted = st.form_submit_button("Submit feedback")
+        if submitted:
+            if not consent:
+                st.error("Please check the sharing box before submitting.")
+                return
+            submitted_key = f"feedback:{model_version}:{model_name}:{molecule_key}"
+            if st.session_state.get(submitted_key):
+                st.info("Feedback for this model and molecule was already submitted in this session.")
+                return
+            prediction_id = str(uuid.uuid4())
+            try:
+                telemetry.save_submission(
+                    prediction_id=prediction_id, model_name=model_name,
+                    model_version=model_version, latency_ms=latency_ms,
+                    predicted_log_s=predictions[model_name],
+                    descriptors=dict(zip(FEATURES, map(float, descriptors))),
+                    outside_training_range=bool(outside.any()),
+                    helpful=(helpful == "Yes"), comment=comment,
+                    measured_log_s=float(measured_log_s) if has_measurement else None,
+                    measurement_notes=measurement_notes if has_measurement else None,
+                )
+                st.session_state[submitted_key] = True
+                st.success("Thank you. Your feedback was saved.")
+            except Exception as error:
+                st.error(f"Feedback could not be saved: {error}")
+
+
+def show_mlop_monitor():
+    """Show protected, opt-in operational and user-feedback summaries."""
+    st.subheader("Opt-in model operations monitor")
+    st.caption("This dashboard reflects only records users chose to submit; it is not a complete traffic or production-accuracy monitor.")
+    admin_token = os.environ.get("AQUASCOPE_ADMIN_TOKEN", "")
+    if not admin_token:
+        st.info("Set AQUASCOPE_ADMIN_TOKEN in the Render environment to protect this dashboard.")
+        return
+    with st.form("monitor_login"):
+        entered = st.text_input("Monitoring access token", type="password")
+        unlock = st.form_submit_button("Unlock dashboard")
+    if unlock:
+        st.session_state["monitor_unlocked"] = hmac.compare_digest(entered, admin_token)
+    if not st.session_state.get("monitor_unlocked"):
+        st.info("Enter the monitoring access token to view stored summaries.")
+        return
+    if not telemetry.database_url():
+        st.warning("DATABASE_URL is not configured, so there are no stored monitoring records to show.")
+        return
+    try:
+        summary, by_model, feedback_summary, recent_feedback = telemetry.load_dashboard_data()
+    except Exception as error:
+        st.error(f"Monitoring data could not be loaded: {error}")
+        return
+    a, b, c, d = st.columns(4)
+    a.metric("Opt-in prediction records", summary["total_events"] or 0)
+    b.metric("Average inference time", f"{summary['average_latency_ms']:.1f} ms" if summary["average_latency_ms"] is not None else "—")
+    c.metric("Range-excursion rate", f"{summary['range_excursion_rate']:.1%}" if summary["range_excursion_rate"] is not None else "—")
+    d.metric("Model versions", summary["model_versions"] or 0)
+    st.caption("Range-excursion rate counts predictions with one or more descriptors outside the training min/max. It is a simple warning signal, not a statistical drift test.")
+    st.markdown("#### Records by model version")
+    st.dataframe(pd.DataFrame(by_model), hide_index=True, width="stretch")
+    a, b, c = st.columns(3)
+    a.metric("Feedback submissions", feedback_summary["feedback_count"] or 0)
+    b.metric("Helpful rating", f"{feedback_summary['helpful_rate']:.1%}" if feedback_summary["helpful_rate"] is not None else "—")
+    c.metric("User-reported measurements", feedback_summary["measured_labels"] or 0)
+    if feedback_summary["measured_labels"]:
+        st.write("User-reported measurement error (not independently verified)")
+        x, y = st.columns(2)
+        x.metric("MAE, logS", f"{feedback_summary['reported_label_mae']:.3f}" if feedback_summary["reported_label_mae"] is not None else "—")
+        y.metric("RMSE, logS", f"{feedback_summary['reported_label_rmse']:.3f}" if feedback_summary["reported_label_rmse"] is not None else "—")
+    st.markdown("#### Recent user feedback")
+    st.dataframe(pd.DataFrame(recent_feedback), hide_index=True, width="stretch")
 
 
 def show_benchmark(frame, targets, audit, bundle):
@@ -176,13 +277,21 @@ def main():
         st.error(f"Experiment could not start: {error}")
         st.info("Check the setup instructions in README.md. You can turn off the neural comparison to run the baseline app.")
         return
-    predict_tab, benchmark_tab, method_tab = st.tabs(["Molecule explorer", "Model benchmark", "How it works"])
+    model_file = os.path.join(os.path.dirname(__file__), "solubility", "models.py")
+    with open(model_file, "rb") as source_file:
+        model_source_hash = hashlib.sha256(source_file.read()).hexdigest()
+    version_payload = f"{dataset_hash}:{model_source_hash}:seed=42:features={','.join(FEATURES)}:neural={neural}"
+    model_version = "aquascope-" + hashlib.sha256(version_payload.encode("utf-8")).hexdigest()[:12]
+    predict_tab, benchmark_tab, method_tab, monitor_tab = st.tabs(
+        ["Molecule explorer", "Model benchmark", "How it works", "MLOps monitor"])
     with predict_tab:
-        show_prediction(frame, bundle)
+        show_prediction(frame, bundle, model_version)
     with benchmark_tab:
         show_benchmark(frame, targets, audit, bundle)
     with method_tab:
         show_method()
+    with monitor_tab:
+        show_mlop_monitor()
     st.divider()
     st.caption("AquaScope · Molecular solubility through the lens of machine learning · Predictions are estimates")
 
